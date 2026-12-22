@@ -1,0 +1,12 @@
+[Unit]
+Description=Dismiss ringing alarms with the volume keys (sfalarmkeys)
+After=user@100000.service
+Wants=user@100000.service
+
+[Service]
+ExecStart=/usr/local/bin/sfalarmkeys
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
