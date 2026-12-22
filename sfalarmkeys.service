@@ -4,7 +4,7 @@ After=user@100000.service
 Wants=user@100000.service
 
 [Service]
-ExecStart=/usr/local/bin/sfalarmkeys
+ExecStart=/usr/bin/sfalarmkeys
 Restart=always
 RestartSec=10
 

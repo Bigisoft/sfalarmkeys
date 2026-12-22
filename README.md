@@ -14,16 +14,13 @@ With sfalarmkeys, pressing **either volume button** while an alarm or timer is r
 
 ## Install
 
-You need a Jolla phone with Sailfish OS 5.x and **Developer mode** turned on (Settings > Developer tools) with a root password set. Then, in the Terminal app:
+1. On your Jolla phone, allow apps from outside the Jolla Store: **Settings > Security > Untrusted software** and turn it on.
+2. Download the latest **sfalarmkeys-...aarch64.rpm** from the [Releases page](https://github.com/Bigisoft/sfalarmkeys/releases/latest) on the phone.
+3. Tap the downloaded file (in the browser's downloads or the File Manager) and confirm **Install**.
 
-```sh
-cd ~/Downloads
-curl -LO https://github.com/Bigisoft/sfalarmkeys/releases/latest/download/sfalarmkeys-aarch64.tar.gz
-tar xzf sfalarmkeys-aarch64.tar.gz && chmod 700 sfalarmkeys
-devel-su sh sfalarmkeys/install.sh "$PWD/sfalarmkeys"
-```
+That is all: there is no app to open. The service starts right away and at every boot.
 
-`devel-su` asks for your root password. That is all: the service starts right away and at every boot.
+**Updating:** download the newer RPM from the Releases page and tap it.
 
 ## How it works (technical)
 
@@ -32,29 +29,21 @@ devel-su sh sfalarmkeys/install.sh "$PWD/sfalarmkeys"
 - On a volume key press while an alarm rings, it answers `timed` the way the on-screen Dismiss does, `com.nokia.time.dialog_response(cookie, -2)` on the system bus (a `false` reply counts as a failure and the next press retries), then closes the alarm dialog with `com.nokia.voland.close(cookie)`.
   - Note: `com.jolla.alarm.ui.dismiss(cookie)` and `com.nokia.time.dismiss` only work on *snoozed* alarms; they silently do nothing for a ringing one.
 - Because the keys are not grabbed, the home screen also handles the press as a volume change; the service reads the media volume (MainVolume2) and ringtone profile volume before, and restores them shortly after.
-- Runs as root (bus monitoring and evdev need it). Written in Go, one static linux/arm64 binary, systemd unit `sfalarmkeys.service`.
+- Runs as root (bus monitoring and evdev need it). Written in Go, one static linux/arm64 binary `/usr/bin/sfalarmkeys`, system unit `sfalarmkeys.service`.
 
 ### Requirements
 
-Sailfish OS 5.x on aarch64 with the standard Clock app (`timed`, `jolla-alarm-ui`). Root (Developer mode).
+Sailfish OS 5.x on aarch64 with the standard Clock app (`timed`, `jolla-alarm-ui`). Untrusted software allowed for the install; Developer mode is not needed.
 
-### Build from source
+### Packaging and building from source
 
-```sh
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags '-s -w' -o sfalarmkeys .
-```
+sfalarmkeys is an RPM (`rpm/sfalarmkeys.spec`) built by GitHub Actions (`.github/workflows/rpm.yml`): a pushed version tag cross-compiles the service (`CGO_ENABLED=0 GOOS=linux GOARCH=arm64`) and runs `rpmbuild --target aarch64` on Ubuntu, then attaches the RPM to the release. The package installs `/usr/bin/sfalarmkeys` and `/usr/lib/systemd/system/sfalarmkeys.service` (enabled in `%post`, so it can be switched off like any service). Installing it over an older script install removes the old copies in `/usr/local/bin` and `/etc/systemd/system`.
 
-To install your build, put `sfalarmkeys`, `sfalarmkeys.service` and `install.sh` in one folder, `chmod 700` it, copy it to the phone and run `install.sh` on it as above.
+To build locally on Linux, install `rpm` and Go, then follow the steps in the workflow file.
 
 ## Uninstall
 
-As root (`devel-su`):
-
-```sh
-systemctl disable --now sfalarmkeys
-rm /usr/local/bin/sfalarmkeys /etc/systemd/system/sfalarmkeys.service
-systemctl daemon-reload
-```
+In the Terminal: `devel-su pkcon remove sfalarmkeys`. This stops the service and removes it; the volume buttons go back to only changing the volume.
 
 ## License
 
