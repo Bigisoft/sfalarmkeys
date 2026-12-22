@@ -24,7 +24,7 @@ jobs:
           mkdir -p src
           GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o src/sfalarmkeys .
       - name: Collect files
-        run: cp sfalarmkeys.service src/
+        run: cp sfalarmkeys.service src/ && cp update/* src/
       - name: Build the RPM
         run: |
           if [ "${GITHUB_REF_TYPE}" = tag ]; then VER="${GITHUB_REF_NAME#v}"; else VER="0.0.0.$(date +%Y%m%d%H%M)"; fi
