@@ -9,16 +9,21 @@
 // monitor, reads the volume keys from evdev without grabbing them, and
 // dismisses by answering timed like the on-screen "Dismiss" does
 // (com.nokia.time.dialog_response(cookie, -2) on the system bus), then
-// closes the dialog with com.nokia.voland.close(cookie).
+// closes the dialog with com.nokia.voland.close(cookie). An alarm answered
+// on the screen (or snoozed with the power key) gets no close() from timed,
+// so the answers themselves (dialog_response calls) are watched too, on the
+// system bus, and such an alarm is forgotten at once.
 // Runs as root (evdev and bus monitoring need it).
 package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -35,7 +40,29 @@ const (
 	maxRinging    = 30 * time.Minute // forget alarms that never got a close()
 )
 
-var busAddr = envOr("SFALARMKEYS_BUS", "unix:path=/run/user/100000/dbus/user_bus_socket")
+// The user whose alarms these are: the first user (uid 100000 on Sailfish),
+// or else the user who is logged in when the service starts.
+var runtimeDir, userUID, userGID, userHome = sessionUser()
+
+func sessionUser() (dir string, uid, gid uint32, home string) {
+	dir, uid, gid, home = "/run/user/100000", 100000, 100000, "/home/defaultuser"
+	if _, err := os.Stat(dir); err != nil {
+		if m, _ := filepath.Glob("/run/user/[1-9]*/dbus/user_bus_socket"); len(m) > 0 {
+			d := filepath.Dir(filepath.Dir(m[0]))
+			if fi, err := os.Stat(d); err == nil {
+				if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+					dir, uid, gid = d, st.Uid, st.Gid
+				}
+			}
+		}
+	}
+	if u, err := user.LookupId(fmt.Sprint(uid)); err == nil && u.HomeDir != "" {
+		home = u.HomeDir
+	}
+	return
+}
+
+var busAddr = envOr("SFALARMKEYS_BUS", "unix:path="+runtimeDir+"/dbus/user_bus_socket")
 
 var sysBusAddr = envOr("SFALARMKEYS_SYSTEM_BUS", "unix:path=/run/dbus/system_bus_socket")
 
@@ -51,26 +78,31 @@ type ringing struct {
 	cookies map[uint32]time.Time
 }
 
-func (r *ringing) add(c uint32) {
+// add notes an alarm that started ringing at t.
+func (r *ringing) add(c uint32, t time.Time) {
 	r.mu.Lock()
-	r.cookies[c] = time.Now()
+	r.cookies[c] = t
 	r.mu.Unlock()
 }
 
-func (r *ringing) del(c uint32) {
-	r.mu.Lock()
-	delete(r.cookies, c)
-	r.mu.Unlock()
-}
-
-// take returns and forgets all alarms that are ringing now.
-func (r *ringing) take() []uint32 {
+// del forgets an alarm; false if it was not known.
+func (r *ringing) del(c uint32) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var out []uint32
+	_, known := r.cookies[c]
+	delete(r.cookies, c)
+	return known
+}
+
+// take returns and forgets all alarms that are ringing now, with the time
+// each started.
+func (r *ringing) take() map[uint32]time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := map[uint32]time.Time{}
 	for c, t := range r.cookies {
 		if time.Since(t) < maxRinging {
-			out = append(out, c)
+			out[c] = t
 		}
 		delete(r.cookies, c)
 	}
@@ -126,7 +158,7 @@ func watchAlarms() error {
 			return fmt.Errorf("dialog_response: %w", err)
 		}
 		if !ok {
-			return fmt.Errorf("timed refused dialog_response for alarm %d", c)
+			return fmt.Errorf("alarm %d: %w", c, errRefused)
 		}
 		// timed does not take the dialog away after an answer it got from
 		// someone else, so close it the way timed would: the alarm UI stops
@@ -176,7 +208,7 @@ func watchAlarms() error {
 				}
 				// clock alarms and timers; leave calendar and call reminders alone
 				if typ == "clock" || typ == "countdown" || typ == "" {
-					alarms.add(c)
+					alarms.add(c, time.Now())
 					go saveVolume()
 					log.Printf("alarm ringing (type %q)", typ)
 				}
@@ -184,8 +216,9 @@ func watchAlarms() error {
 		case "close":
 			if len(msg.Body) > 0 {
 				if c, ok := msg.Body[0].(uint32); ok {
-					alarms.del(c)
-					log.Printf("alarm %d closed", c)
+					if alarms.del(c) {
+						log.Printf("alarm %d closed", c)
+					}
 				}
 			}
 		}
@@ -194,6 +227,37 @@ func watchAlarms() error {
 }
 
 var dismiss = func(uint32) error { return fmt.Errorf("not connected") }
+
+// timed's "no" to an answer: the alarm is not waiting for one (any more)
+var errRefused = errors.New("timed refused the answer")
+
+// watchAnswers forgets an alarm as soon as anyone answers it. The alarm
+// screen's Dismiss and Snooze, and the power key's snooze, tell timed with
+// dialog_response(cookie, button) on the system bus; timed sends no close()
+// for those, and a volume key pressed later must not answer such an alarm
+// again (that would dismiss a snoozed one) or put an old volume back.
+func watchAnswers() error {
+	mon, err := dbus.Connect(sysBusAddr)
+	if err != nil {
+		return fmt.Errorf("system bus: %w", err)
+	}
+	defer mon.Close()
+	rules := []string{"type='method_call',interface='com.nokia.time',member='dialog_response'"}
+	if c := mon.BusObject().Call("org.freedesktop.DBus.Monitoring.BecomeMonitor", 0, rules, uint32(0)); c.Err != nil {
+		return fmt.Errorf("system bus: become monitor: %w", c.Err)
+	}
+	ch := make(chan *dbus.Message, 32)
+	mon.Eavesdrop(ch)
+	for msg := range ch {
+		if len(msg.Body) == 0 {
+			continue
+		}
+		if c, ok := msg.Body[0].(uint32); ok && alarms.del(c) {
+			log.Printf("alarm %d answered", c)
+		}
+	}
+	return fmt.Errorf("system bus: monitor connection closed")
+}
 
 // ---------- volume keys from evdev ----------
 
@@ -243,16 +307,25 @@ func readKeys(dev string) {
 			code := binary.LittleEndian.Uint16(buf[18:])
 			value := int32(binary.LittleEndian.Uint32(buf[20:]))
 			if typ == evKey && value == 1 && (code == keyVolumeDown || code == keyVolumeUp) {
-				cookies := alarms.take()
-				for _, c := range cookies {
-					if err := dismiss(c); err != nil {
-						log.Printf("dismiss failed: %v", err)
-						alarms.add(c) // still ringing: let the next press try again
-					} else {
+				dismissed := false
+				for c, since := range alarms.take() {
+					err := dismiss(c)
+					switch {
+					case err == nil:
+						dismissed = true
 						log.Printf("alarm dismissed by volume key")
+					case errors.Is(err, errRefused):
+						// answered elsewhere already: not ringing, forget it
+						log.Printf("dismiss: %v", err)
+					default:
+						log.Printf("dismiss failed: %v", err)
+						// maybe still ringing: let the next press try again,
+						// within the time this alarm had left
+						alarms.add(c, since)
 					}
 				}
-				if len(cookies) > 0 {
+				// only a key press that dismissed an alarm is undone
+				if dismissed {
 					go restoreVolume()
 				}
 			}
@@ -269,12 +342,7 @@ func readKeys(dev string) {
 // MainVolume2 interface lives on PulseAudio's private D-Bus socket, which
 // only the user may use, so it is reached through a helper run as that user.
 
-const (
-	userUID = 100000
-	userGID = 100000
-)
-
-const pulseAddr = "unix:path=/run/user/100000/pulse/dbus-socket"
+var pulseAddr = "unix:path=" + runtimeDir + "/pulse/dbus-socket"
 
 // runAsUser reads ("get") or sets ("set", N) the MainVolume2 step with
 // dbus-send run as the user (godbus does not talk to this peer socket).
@@ -292,7 +360,7 @@ func runAsUser(args ...string) (string, error) {
 		return "", fmt.Errorf("bad volume command")
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: userUID, Gid: userGID}}
-	cmd.Env = []string{"HOME=/home/defaultuser", "XDG_RUNTIME_DIR=/run/user/100000"}
+	cmd.Env = []string{"HOME=" + userHome, "XDG_RUNTIME_DIR=" + runtimeDir}
 	out, err := cmd.CombinedOutput()
 	s := strings.TrimSpace(string(out))
 	if err != nil {
@@ -354,7 +422,12 @@ func saveVolume() {
 func restoreVolume() {
 	savedVolume.Lock()
 	step, prof, ring := savedVolume.step, savedVolume.profile, savedVolume.ringtone
+	// used once: a later dismissal must not bring these old levels back
+	savedVolume.step, savedVolume.profile, savedVolume.ringtone = "", "", ""
 	savedVolume.Unlock()
+	if step == "" && prof == "" && ring == "" {
+		return
+	}
 	// let the system handle the key press first, then put everything back;
 	// a second pass catches a late volume change
 	for _, wait := range []time.Duration{300 * time.Millisecond, 900 * time.Millisecond} {
@@ -398,6 +471,12 @@ func main() {
 	for _, d := range devs {
 		go readKeys(d)
 	}
+	go func() {
+		for {
+			log.Printf("%v; retrying in 10s", watchAnswers())
+			time.Sleep(10 * time.Second)
+		}
+	}()
 	for {
 		if err := watchAlarms(); err != nil {
 			log.Printf("%v; retrying in 10s", err)
